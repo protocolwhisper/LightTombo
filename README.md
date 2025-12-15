@@ -6,7 +6,7 @@ Transaction stream service for the Movement ecosystem MVP.
 
 **gRPC Transaction Stream as the source, REST only for enrichment**
 
-- **Real-time**: gRPC `aptos.indexer.v1.RawData/GetTransactions` (Transaction Stream – Real-time data)
+- **Real-time**: gRPC `move.indexer.v1.RawData/GetTransactions` (Transaction Stream – Real-time data)
 - **Backfill + lookups**: REST for extra context
 
 ## REST Endpoints
