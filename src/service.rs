@@ -2,13 +2,14 @@ use crate::error::ServiceError;
 use crate::types::*;
 use std::{pin::Pin, sync::Arc};
 use tokio::sync::broadcast;
-use tracing::warn;
+use tracing::{info, warn};
 
 pub struct AppState {
     pub grpc_client: Arc<dyn GrpcClient + Send + Sync>,
     pub rest_client: Arc<dyn RestClient + Send + Sync>,
     pub tx_broadcast: broadcast::Sender<WebSocketMessage>,
     pub cursor: Arc<tokio::sync::RwLock<u64>>,
+    pub contract_filter: Arc<tokio::sync::RwLock<Option<String>>>,
 }
 
 pub trait GrpcClient {
@@ -71,8 +72,31 @@ impl GrpcClient for MovementGrpcClient {
         let client = self.client.clone();
         Box::pin(async move {
             let response = client.get(&url).send().await?;
-            let txs: Vec<Transaction> = response.json().await?;
-            Ok(txs)
+            
+            // Check status first
+            if !response.status().is_success() {
+                let error_text = response.text().await.unwrap_or_default();
+                warn!("API error for version {}: {}", start_version, &error_text[..error_text.len().min(200)]);
+                return Ok(Vec::new()); // Return empty instead of error
+            }
+            
+            // Try to parse as JSON
+            let text = response.text().await?;
+            
+            // Check if it's an error response
+            if text.contains("\"error\"") || text.contains("\"message\"") {
+                warn!("API returned error for version {}: {}", start_version, &text[..text.len().min(200)]);
+                return Ok(Vec::new());
+            }
+            
+            // Parse as transactions
+            match serde_json::from_str::<Vec<Transaction>>(&text) {
+                Ok(txs) => Ok(txs),
+                Err(e) => {
+                    warn!("Failed to parse transactions at version {}: {}", start_version, e);
+                    Ok(Vec::new()) // Return empty instead of failing
+                }
+            }
         })
     }
 }
@@ -156,7 +180,9 @@ impl RestClient for MovementRestClient {
     }
 }
 
-pub fn decode_transaction(tx: &Transaction) -> Vec<WebSocketMessage> {
+/// Decode transaction events, optionally filtering by contract address.
+/// The contract_filter should be a hex address like "0x46566b4a16a1261ab400ab5b9067de84ba152b5eb4016b217187f2a2ca980c5a"
+pub fn decode_transaction(tx: &Transaction, contract_filter: Option<&str>) -> Vec<WebSocketMessage> {
     let mut messages = Vec::new();
     let version = tx.version;
     let hash = tx.hash.clone();
@@ -165,14 +191,42 @@ pub fn decode_transaction(tx: &Transaction) -> Vec<WebSocketMessage> {
         let event_type = event.type_.clone();
         let data = event.data.clone();
 
+        // If contract filter is set, check if this event's type contains the contract address
+        if let Some(filter) = contract_filter {
+            if !filter.is_empty() {
+                let filter_lower = filter.to_lowercase();
+                let event_type_lower = event_type.to_lowercase();
+                
+                // Check if event type contains the contract address
+                // Event types look like: "0x46566b4a...::liquidity_pool::SwapEvent"
+                if !event_type_lower.contains(&filter_lower) {
+                    // Also check the payload function for the contract address
+                    let payload_matches = tx.payload.as_ref()
+                        .and_then(|p| p.function.as_ref())
+                        .map(|f| f.to_lowercase().contains(&filter_lower))
+                        .unwrap_or(false);
+                    
+                    if !payload_matches {
+                        continue; // Skip events not from this contract
+                    }
+                }
+            }
+        }
+
         // Use Case 1: Decode Coin Transfers
         if event_type.contains("0x1::coin::TransferEvent") 
             || event_type.contains("0x1::coin::DepositEvent")
             || event_type.contains("0x1::coin::WithdrawEvent")
             || event_type.contains("TransferEvent")
-            || event_type.contains("DepositEvent") {
+            || event_type.contains("DepositEvent")
+            || event_type.contains("0x1::fungible_asset::Deposit")
+            || event_type.contains("0x1::fungible_asset::Withdraw") {
             
-            if let Some(transfer) = decode_transfer(&tx, event) {
+            // Extract contract address from event type
+            let contract_addr = event_type.split("::").next().map(|s| s.to_string());
+            
+            if let Some(mut transfer) = decode_transfer(tx, event) {
+                transfer.contract_address = contract_addr;
                 messages.push(WebSocketMessage {
                     type_: "transfer".to_string(),
                     data: serde_json::to_value(transfer).unwrap_or_default(),
@@ -180,23 +234,60 @@ pub fn decode_transaction(tx: &Transaction) -> Vec<WebSocketMessage> {
                 });
             }
         } 
-        // Use Case 2: Decode DEX Swaps
+        // Use Case 2: Decode DEX Swaps (specific swap decoding)
         else if event_type.contains("SwapEvent") 
-            || event_type.contains("Swap")
-            || event_type.contains("swap")
+            || (event_type.contains("Swap") && !event_type.contains("CollectFee") && !event_type.contains("AddLiquidity") && !event_type.contains("RemoveLiquidity"))
             || tx.payload.as_ref().and_then(|p| p.function.as_ref()).map(|f| f.contains("swap")).unwrap_or(false) {
             
-            if let Some(swap) = decode_swap(&tx, event) {
+            // Extract contract address from event type (e.g., "0x46566b4a...::liquidity_pool::SwapEvent")
+            let contract_addr = event_type.split("::").next().map(|s| s.to_string());
+            
+            if let Some(mut swap) = decode_swap(tx, event) {
+                swap.contract_address = contract_addr;
                 messages.push(WebSocketMessage {
                     type_: "swap".to_string(),
                     data: serde_json::to_value(swap).unwrap_or_default(),
                     cursor: version,
                 });
             }
-        } 
+        }
+        // Use Case 3: Decode other DEX events (CollectFee, AddLiquidity, RemoveLiquidity, etc.)
+        else if event_type.contains("liquidity_pool::") 
+            || event_type.contains("CollectFee")
+            || event_type.contains("AddLiquidity")
+            || event_type.contains("RemoveLiquidity")
+            || event_type.contains("Position")
+            || (event_type.contains("Event") && !event_type.starts_with("0x1::")) {
+            
+            // Extract contract address and event name
+            let parts: Vec<&str> = event_type.split("::").collect();
+            let contract_addr = parts.first().map(|s| s.to_string()).unwrap_or_else(|| "unknown".to_string());
+            let event_name = parts.last().map(|s| *s).unwrap_or("UnknownEvent");
+            
+            // Check if this is from a DEX contract (not standard library)
+            if !contract_addr.starts_with("0x1") && contract_addr.len() > 10 {
+                let account = tx.sender.clone().unwrap_or_else(|| "unknown".to_string());
+                
+                let dex_event = DexEvent {
+                    version,
+                    hash: hash.clone(),
+                    account,
+                    event_type: event_name.to_string(),
+                    contract_address: contract_addr.clone(),
+                    event_data: data.clone(),
+                    timestamp: tx.timestamp.unwrap_or(0),
+                };
+                
+                messages.push(WebSocketMessage {
+                    type_: "dex_event".to_string(),
+                    data: serde_json::to_value(dex_event).unwrap_or_default(),
+                    cursor: version,
+                });
+            }
+        }
         // Mint/Burn events
         else if event_type.contains("MintEvent") || event_type.contains("BurnEvent") {
-            if let Some(mint_burn) = decode_mint_burn(&tx, event) {
+            if let Some(mint_burn) = decode_mint_burn(tx, event) {
                 messages.push(WebSocketMessage {
                     type_: if mint_burn.is_mint {
                         "mint".to_string()
@@ -208,21 +299,6 @@ pub fn decode_transaction(tx: &Transaction) -> Vec<WebSocketMessage> {
                 });
             }
         }
-
-        // Always include account activity
-        messages.push(WebSocketMessage {
-            type_: "account_activity".to_string(),
-            data: serde_json::to_value(AccountActivity {
-                version,
-                hash: hash.clone(),
-                account: tx.sender.clone().unwrap_or_else(|| "unknown".to_string()),
-                activity_type: event_type,
-                details: data,
-                timestamp: tx.timestamp.unwrap_or(0),
-            })
-            .unwrap_or_default(),
-            cursor: version,
-        });
     }
 
     messages
@@ -290,6 +366,7 @@ fn decode_transfer(tx: &Transaction, event: &Event) -> Option<Transfer> {
         amount,
         token_type,
         timestamp: tx.timestamp.unwrap_or(0),
+        contract_address: None, // Will be set by caller
     })
 }
 
@@ -382,6 +459,7 @@ fn decode_swap(tx: &Transaction, event: &Event) -> Option<Swap> {
         amount_in,
         amount_out,
         timestamp: tx.timestamp.unwrap_or(0),
+        contract_address: None, // Will be set by caller
     })
 }
 
@@ -417,8 +495,24 @@ fn decode_mint_burn(tx: &Transaction, event: &Event) -> Option<MintBurn> {
 }
 
 pub async fn stream_transactions(state: Arc<AppState>) {
-    let mut current_version = 0u64;
+    // Start from a recent version (1000 transactions back) to catch up faster
+    let mut current_version = match state.rest_client.get_ledger_info().await {
+        Ok(info) => {
+            // Start from 1000 transactions before the latest to catch up quickly
+            let start_version = info.ledger_version.saturating_sub(1000);
+            info!("Starting from ledger version: {} (latest: {})", start_version, info.ledger_version);
+            start_version
+        }
+        Err(e) => {
+            warn!("Failed to get ledger info, starting from 0: {}", e);
+            0u64
+        }
+    };
+    
     loop {
+        // Get the current contract filter
+        let contract_filter = state.contract_filter.read().await.clone();
+        
         match state.grpc_client.get_transactions(current_version, 100).await {
             Ok(txs) => {
                 if txs.is_empty() {
@@ -427,11 +521,10 @@ pub async fn stream_transactions(state: Arc<AppState>) {
                 }
 
                 for tx in txs {
-                    let messages = decode_transaction(&tx);
+                    let messages = decode_transaction(&tx, contract_filter.as_deref());
                     for msg in messages {
-                        if state.tx_broadcast.send(msg).is_err() {
-                            warn!("No WebSocket subscribers");
-                        }
+                        // Silently ignore if no subscribers - this is normal
+                        let _ = state.tx_broadcast.send(msg);
                     }
                     current_version = current_version.max(tx.version + 1);
                 }
@@ -440,6 +533,14 @@ pub async fn stream_transactions(state: Arc<AppState>) {
             }
             Err(e) => {
                 warn!("Error fetching transactions: {}", e);
+                // If we get an error, try to get the latest ledger version and continue from there
+                if let Ok(info) = state.rest_client.get_ledger_info().await {
+                    let latest = info.ledger_version;
+                    if current_version < latest {
+                        warn!("Resetting to latest version: {}", latest);
+                        current_version = latest.saturating_sub(1000); // Start a bit back
+                    }
+                }
                 tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
             }
         }
@@ -487,7 +588,7 @@ mod tests {
         assert_eq!(tx.sender.as_ref().unwrap(), "0xd196af9f71857c169a9dc358343af274a74cea30eb0cb70115ff7e604b8e3204");
         assert_eq!(tx.events.len(), 1);
         
-        let messages = decode_transaction(&tx);
+        let messages = decode_transaction(&tx, None);
         assert!(!messages.is_empty());
         
         // Should have a swap message and an account_activity message
@@ -536,7 +637,7 @@ mod tests {
         });
 
         let tx: Transaction = serde_json::from_value(tx_json).expect("Failed to parse transaction");
-        let messages = decode_transaction(&tx);
+        let messages = decode_transaction(&tx, None);
         
         // Should have messages for the events
         assert!(!messages.is_empty());

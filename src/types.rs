@@ -46,20 +46,42 @@ pub struct Transaction {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransactionPayload {
     #[serde(rename = "type")]
+    #[serde(deserialize_with = "deserialize_payload_type")]
     pub type_: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub type_arguments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arguments: Vec<serde_json::Value>,
-    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<serde_json::Value>, // Can be string or object {"bytecode":"..."}
+    // Allow extra fields for different payload types
+    #[serde(flatten)]
+    #[serde(default)]
+    pub extra: serde_json::Value,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TransactionSignature {
-    #[serde(rename = "type")]
-    pub type_: String,
-    pub public_key: String,
-    pub signature: String,
+fn deserialize_payload_type<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrObject {
+        String(String),
+        Object(serde_json::Value),
+    }
+    
+    match StringOrObject::deserialize(deserializer)? {
+        StringOrObject::String(s) => Ok(s),
+        StringOrObject::Object(_) => Ok("unknown".to_string()), // If it's an object, just use "unknown"
+    }
 }
+
+// TransactionSignature can be various formats, so we accept any JSON value
+pub type TransactionSignature = serde_json::Value;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventGuid {
@@ -89,6 +111,8 @@ pub struct Transfer {
     pub amount: u64,
     pub token_type: String,
     pub timestamp: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_address: Option<String>, // The contract that emitted this event
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +124,19 @@ pub struct Swap {
     pub token_out: String,
     pub amount_in: u64,
     pub amount_out: u64,
+    pub timestamp: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_address: Option<String>, // The contract that emitted this event
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DexEvent {
+    pub version: u64,
+    pub hash: String,
+    pub account: String,
+    pub event_type: String, // e.g., "CollectFeeEvent", "AddLiquidityEvent", "RemoveLiquidityEvent"
+    pub contract_address: String,
+    pub event_data: serde_json::Value, // Raw event data
     pub timestamp: u64,
 }
 
