@@ -116,7 +116,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
 
     let node_url = std::env::var("MOVEMENT_NODE_URL")
-        .unwrap_or_else(|_| "http://localhost:8080".to_string());
+        .unwrap_or_else(|_| "https://rpc.ankr.com/http/movement_mainnet/v1".to_string());
     let grpc_endpoint = std::env::var("MOVEMENT_GRPC_ENDPOINT")
         .unwrap_or_else(|_| node_url.clone());
 

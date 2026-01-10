@@ -50,3 +50,4 @@ Currently running on a test server at home for hackathon purposes. Service avail
 - Table item endpoints (`/tables/...`)
 - Batch submit / simulation endpoints (wallet/relayer territory)
 
+
