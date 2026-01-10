@@ -9,7 +9,6 @@ pub struct AppState {
     pub rest_client: Arc<dyn RestClient + Send + Sync>,
     pub tx_broadcast: broadcast::Sender<WebSocketMessage>,
     pub cursor: Arc<tokio::sync::RwLock<u64>>,
-    pub contract_filter: Arc<tokio::sync::RwLock<Option<String>>>,
 }
 
 pub trait GrpcClient {
@@ -510,9 +509,6 @@ pub async fn stream_transactions(state: Arc<AppState>) {
     };
     
     loop {
-        // Get the current contract filter
-        let contract_filter = state.contract_filter.read().await.clone();
-        
         match state.grpc_client.get_transactions(current_version, 100).await {
             Ok(txs) => {
                 if txs.is_empty() {
@@ -521,7 +517,8 @@ pub async fn stream_transactions(state: Arc<AppState>) {
                 }
 
                 for tx in txs {
-                    let messages = decode_transaction(&tx, contract_filter.as_deref());
+                    // No global filter - decode all transactions, filtering happens in WebSocket handler
+                    let messages = decode_transaction(&tx, None);
                     for msg in messages {
                         // Silently ignore if no subscribers - this is normal
                         let _ = state.tx_broadcast.send(msg);
