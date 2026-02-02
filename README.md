@@ -18,9 +18,13 @@ The frontend provides:
 
 ### Backend
 
-1. Set the Ankr endpoint:
+1. Set the Ankr endpoint (the code will automatically append `/v1` if needed):
 ```bash
-export MOVEMENT_NODE_URL=https://rpc.ankr.com/http/movement_mainnet/v1
+# For Ankr premium endpoint with API key:
+export MOVEMENT_NODE_URL=https://rpc.ankr.com/premium-http/movement_mainnet/YOUR_API_KEY
+
+# Or use the free testnet endpoint:
+export MOVEMENT_NODE_URL=https://rpc.ankr.com/http/movement_testnet/v1
 ```
 
 2. Run the backend in release mode:
@@ -90,7 +94,9 @@ websocat "ws://localhost:3001/ws?contract=0x46566b4a16a1261ab400ab5b9067de84ba15
 ## Configuration
 
 Set environment variables:
-- `MOVEMENT_NODE_URL` - REST API endpoint (default: `https://rpc.ankr.com/http/movement_testnet/v1`)
+- `MOVEMENT_NODE_URL` - REST API endpoint. The code will automatically append `/v1` if not present. 
+  - Default: `https://rpc.ankr.com/http/movement_testnet/v1`
+  - Ankr premium: `https://rpc.ankr.com/premium-http/movement_mainnet/YOUR_API_KEY`
 - `MOVEMENT_GRPC_ENDPOINT` - gRPC endpoint (defaults to `MOVEMENT_NODE_URL`)
 
 The server runs on port **3001** by default.

@@ -85,41 +85,28 @@ async fn websocket_handler(
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>, contract_address: String) {
     let (mut sender, mut receiver) = socket.split();
     let mut rx = state.tx_broadcast.subscribe();
-    let mut cursor = *state.cursor.read().await;
     let filter_address = contract_address.trim().to_lowercase();
+
+    // Register the filter so the service knows to decode transactions for this contract
+    if !filter_address.is_empty() {
+        state.active_filters.write().await.insert(filter_address.clone());
+        // Reset cursor to current ledger version so we only process NEW transactions
+        // This prevents processing old transactions when filter is first added
+        if let Ok(info) = state.rest_client.get_ledger_info().await {
+            *state.cursor.write().await = info.ledger_version;
+            info!("WebSocket client connected with contract filter: {} - starting from ledger version {}", filter_address, info.ledger_version);
+        } else {
+            info!("WebSocket client connected with contract filter: {}", filter_address);
+        }
+    } else {
+        info!("WebSocket client connected without contract filter");
+    }
 
     let mut send_task = tokio::spawn(async move {
         while let Ok(msg) = rx.recv().await {
-            if msg.cursor > cursor {
-                cursor = msg.cursor;
-                
-                // Filter by contract address if provided
-                if !filter_address.is_empty() {
-                    let contract_addr = msg.data
-                        .get("contract_address")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_lowercase();
-                    
-                    let event_account = msg.data
-                        .get("account")
-                        .or_else(|| msg.data.get("from"))
-                        .or_else(|| msg.data.get("to"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_lowercase();
-                    
-                    let matches = contract_addr == filter_address || event_account.contains(&filter_address);
-                    
-                    if !matches {
-                        continue;
-                    }
-                }
-                
-                let text = serde_json::to_string(&msg).unwrap_or_default();
-                if sender.send(Message::Text(text.into())).await.is_err() {
-                    break;
-                }
+            let text = serde_json::to_string(&msg).unwrap_or_default();
+            if sender.send(Message::Text(text.into())).await.is_err() {
+                break;
             }
         }
     });
@@ -136,6 +123,12 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, contract_address
         _ = (&mut send_task) => recv_task.abort(),
         _ = (&mut recv_task) => send_task.abort(),
     };
+
+    // Cleanup: remove the filter when client disconnects
+    if !filter_address.is_empty() {
+        state.active_filters.write().await.remove(&filter_address);
+        info!("WebSocket client disconnected, removed filter: {}", filter_address);
+    }
 }
 
 #[tokio::main]
@@ -143,7 +136,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
 
     let node_url = std::env::var("MOVEMENT_NODE_URL")
-        .unwrap_or_else(|_| "https://rpc.ankr.com/http/movement_testnet/v1".to_string());
+        .unwrap_or_else(|_| "https://rpc.ankr.com/premium-http/movement_mainnet/faf5b94f5b6d0c334b2ae92398d498a799e9c682c390b02050c325fb55425b0b".to_string());
     let grpc_endpoint = std::env::var("MOVEMENT_GRPC_ENDPOINT")
         .unwrap_or_else(|_| node_url.clone());
 
@@ -152,12 +145,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (tx_broadcast, _) = broadcast::channel::<WebSocketMessage>(1000);
     let cursor = Arc::new(tokio::sync::RwLock::new(0u64));
+    let active_filters = Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new()));
 
     let state = Arc::new(AppState {
         grpc_client,
         rest_client,
         tx_broadcast,
         cursor,
+        active_filters,
     });
 
     let state_clone = state.clone();

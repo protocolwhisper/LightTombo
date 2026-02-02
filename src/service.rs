@@ -1,6 +1,6 @@
 use crate::error::ServiceError;
 use crate::types::*;
-use std::{pin::Pin, sync::Arc};
+use std::{pin::Pin, sync::Arc, collections::HashSet};
 use tokio::sync::broadcast;
 use tracing::{info, warn};
 
@@ -9,6 +9,7 @@ pub struct AppState {
     pub rest_client: Arc<dyn RestClient + Send + Sync>,
     pub tx_broadcast: broadcast::Sender<WebSocketMessage>,
     pub cursor: Arc<tokio::sync::RwLock<u64>>,
+    pub active_filters: Arc<tokio::sync::RwLock<HashSet<String>>>, // Track active contract filters from WebSocket clients
 }
 
 pub trait GrpcClient {
@@ -71,20 +72,30 @@ impl GrpcClient for MovementGrpcClient {
         let client = self.client.clone();
         Box::pin(async move {
             let response = client.get(&url).send().await?;
-            
-            // Check status first
-            if !response.status().is_success() {
-                let error_text = response.text().await.unwrap_or_default();
-                warn!("API error for version {}: {}", start_version, &error_text[..error_text.len().min(200)]);
-                return Ok(Vec::new()); // Return empty instead of error
-            }
-            
-            // Try to parse as JSON
+            let status = response.status();
             let text = response.text().await?;
             
-            // Check if it's an error response
-            if text.contains("\"error\"") || text.contains("\"message\"") {
-                warn!("API returned error for version {}: {}", start_version, &text[..text.len().min(200)]);
+            // Check if it's an error response (either non-200 status or error JSON)
+            if !status.is_success() || text.contains("\"error\"") || text.contains("\"error_code\"") {
+                // Try to parse error JSON to extract max version if it's an "invalid_input" error
+                if let Ok(error_json) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let Some(error_code) = error_json.get("error_code").and_then(|v| v.as_str()) {
+                        if error_code == "invalid_input" {
+                            if let Some(message) = error_json.get("message").and_then(|v| v.as_str()) {
+                                // Parse message like "Given start value (X) is higher than the current ledger version, it must be < Y"
+                                if message.contains("higher than the current ledger version") {
+                                    // Silently return empty vec - this is expected when we're ahead of the ledger
+                                    // stream_transactions will handle adjusting the cursor
+                                    return Ok(Vec::new());
+                                }
+                            }
+                        }
+                    }
+                }
+                // Only log if it's not the expected "ahead of ledger" error
+                if !text.contains("higher than the current ledger version") {
+                    warn!("API error for version {}: {}", start_version, &text[..text.len().min(200)]);
+                }
                 return Ok(Vec::new());
             }
             
@@ -212,7 +223,7 @@ pub fn decode_transaction(tx: &Transaction, contract_filter: Option<&str>) -> Ve
             }
         }
 
-        // Use Case 1: Decode Coin Transfers
+        // Use Case 1: Decode Coin Transfers (Deposit/Withdraw/Transfer)
         if event_type.contains("0x1::coin::TransferEvent") 
             || event_type.contains("0x1::coin::DepositEvent")
             || event_type.contains("0x1::coin::WithdrawEvent")
@@ -224,10 +235,19 @@ pub fn decode_transaction(tx: &Transaction, contract_filter: Option<&str>) -> Ve
             // Extract contract address from event type
             let contract_addr = event_type.split("::").next().map(|s| s.to_string());
             
+            // Determine specific event type for clearer display
+            let msg_type = if event_type.contains("Deposit") {
+                "deposit"
+            } else if event_type.contains("Withdraw") {
+                "withdraw"
+            } else {
+                "transfer"
+            };
+            
             if let Some(mut transfer) = decode_transfer(tx, event) {
                 transfer.contract_address = contract_addr;
                 messages.push(WebSocketMessage {
-                    type_: "transfer".to_string(),
+                    type_: msg_type.to_string(),
                     data: serde_json::to_value(transfer).unwrap_or_default(),
                     cursor: version,
                 });
@@ -305,33 +325,9 @@ pub fn decode_transaction(tx: &Transaction, contract_filter: Option<&str>) -> Ve
 
 fn decode_transfer(tx: &Transaction, event: &Event) -> Option<Transfer> {
     let data = event.data.as_object()?;
+    let event_type = &event.type_;
     
-    // Movement uses different field names - try multiple patterns
-    let from = data
-        .get("from")
-        .or_else(|| data.get("sender"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .or_else(|| {
-            // Sometimes it's nested
-            data.get("sender_address")
-                .or_else(|| data.get("from_address"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-        })?;
-    
-    let to = data
-        .get("to")
-        .or_else(|| data.get("receiver"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .or_else(|| {
-            data.get("receiver_address")
-                .or_else(|| data.get("to_address"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-        })?;
-    
+    // Get amount first (required for all transfer types)
     let amount = data
         .get("amount")
         .or_else(|| data.get("value"))
@@ -344,8 +340,59 @@ fn decode_transfer(tx: &Transaction, event: &Event) -> Option<Transfer> {
                 .and_then(|s| s.parse::<u64>().ok())
         })?;
     
+    // For DepositEvent/WithdrawEvent, infer from/to from transaction context
+    let (from, to) = if event_type.contains("DepositEvent") || event_type.contains("Deposit") {
+        // Deposit: from is sender, to is the account receiving
+        let from = tx.sender.clone().unwrap_or_else(|| "unknown".to_string());
+        let to = data.get("account")
+            .or_else(|| data.get("store"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        (from, to)
+    } else if event_type.contains("WithdrawEvent") || event_type.contains("Withdraw") {
+        // Withdraw: from is the account, to is unknown (could be external)
+        let from = data.get("account")
+            .or_else(|| data.get("store"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .or_else(|| tx.sender.clone())
+            .unwrap_or_else(|| "unknown".to_string());
+        let to = tx.sender.clone().unwrap_or_else(|| "unknown".to_string());
+        (from, to)
+    } else {
+        // Standard TransferEvent with from/to fields
+        let from = data
+            .get("from")
+            .or_else(|| data.get("sender"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                data.get("sender_address")
+                    .or_else(|| data.get("from_address"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
+            .or_else(|| tx.sender.clone())
+            .unwrap_or_else(|| "unknown".to_string());
+        
+        let to = data
+            .get("to")
+            .or_else(|| data.get("receiver"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                data.get("receiver_address")
+                    .or_else(|| data.get("to_address"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| "unknown".to_string());
+        (from, to)
+    };
+    
     // Extract token type from event type or data
-    let token_type = event.type_
+    let token_type = event_type
         .split("::")
         .nth(2)
         .map(|s| s.split("<").next().unwrap_or(s).to_string())
@@ -467,19 +514,39 @@ fn decode_mint_burn(tx: &Transaction, event: &Event) -> Option<MintBurn> {
     let is_mint = event.type_.contains("Mint");
     let account = data
         .get("account")
+        .or_else(|| data.get("owner"))
+        .or_else(|| data.get("store"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .or_else(|| tx.sender.clone())
         .unwrap_or_else(|| "unknown".to_string());
+    
+    // Extract token type from event type or data
     let token_type = data
         .get("token_type")
+        .or_else(|| data.get("coin_type"))
         .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_string();
+        .map(|s| s.to_string())
+        .or_else(|| {
+            // Try to extract from event type
+            event.type_.split("::").nth(1).map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+    
+    // Parse amount (handle both number and string formats)
+    let raw_amount = data.get("amount")
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            data.get("amount")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<u64>().ok())
+        })
+        .unwrap_or(0);
+    
     let amount = if is_mint {
-        data.get("amount")?.as_u64()? as i64
+        raw_amount as i64
     } else {
-        -(data.get("amount")?.as_u64()? as i64)
+        -(raw_amount as i64)
     };
 
     Some(MintBurn {
@@ -494,12 +561,12 @@ fn decode_mint_burn(tx: &Transaction, event: &Event) -> Option<MintBurn> {
 }
 
 pub async fn stream_transactions(state: Arc<AppState>) {
-    // Start from a recent version (1000 transactions back) to catch up faster
+    // Start from the latest ledger version + 1 to only get NEW transactions (no catch-up)
     let mut current_version = match state.rest_client.get_ledger_info().await {
         Ok(info) => {
-            // Start from 1000 transactions before the latest to catch up quickly
-            let start_version = info.ledger_version.saturating_sub(1000);
-            info!("Starting from ledger version: {} (latest: {})", start_version, info.ledger_version);
+            // Start from latest + 1 so we only get transactions that happen AFTER we start
+            let start_version = info.ledger_version + 1;
+            info!("Starting from ledger version: {} (latest: {}) - will only process NEW transactions", start_version, info.ledger_version);
             start_version
         }
         Err(e) => {
@@ -509,19 +576,105 @@ pub async fn stream_transactions(state: Arc<AppState>) {
     };
     
     loop {
+        // Sync with cursor if it was updated (e.g., when a filter is added)
+        let cursor_version = *state.cursor.read().await;
+        if cursor_version > current_version {
+            current_version = cursor_version;
+            info!("Synced to cursor version: {} (filter was added)", current_version);
+        }
+        
         match state.grpc_client.get_transactions(current_version, 100).await {
             Ok(txs) => {
                 if txs.is_empty() {
-                    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+                    // If we got empty results, check if we're ahead of the ledger
+                    if let Ok(info) = state.rest_client.get_ledger_info().await {
+                        let latest = info.ledger_version;
+                        if current_version > latest {
+                            // We're ahead, silently adjust to wait for new blocks
+                            current_version = latest; // Start from current
+                            *state.cursor.write().await = current_version;
+                        }
+                    }
+                    tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
                     continue;
                 }
 
+                // Get active contract filters
+                let active_filters = state.active_filters.read().await.clone();
+                
+                // If no contract filters are active, skip decoding entirely
+                if active_filters.is_empty() {
+                    for tx in txs {
+                        current_version = current_version.max(tx.version + 1);
+                    }
+                    *state.cursor.write().await = current_version;
+                    continue;
+                }
+                
                 for tx in txs {
-                    // No global filter - decode all transactions, filtering happens in WebSocket handler
-                    let messages = decode_transaction(&tx, None);
-                    for msg in messages {
-                        // Silently ignore if no subscribers - this is normal
-                        let _ = state.tx_broadcast.send(msg);
+                    // Only decode transactions matching active filters
+                    let messages = {
+                        // Check if this transaction matches any active filter
+                        // A transaction matches if ANY of these contain the filter:
+                        // 1. Event type contains the contract address
+                        // 2. Payload function contains the contract address
+                        // 3. Sender address matches the filter
+                        let mut matches_filter = false;
+                        for filter in &active_filters {
+                            let filter_lower = filter.to_lowercase();
+                            
+                            // Check if any event type contains the filter
+                            for event in &tx.events {
+                                let event_type_lower = event.type_.to_lowercase();
+                                if event_type_lower.contains(&filter_lower) {
+                                    matches_filter = true;
+                                    break;
+                                }
+                            }
+                            
+                            // Check payload function
+                            if !matches_filter {
+                                if let Some(payload) = &tx.payload {
+                                    if let Some(function) = &payload.function {
+                                        if function.to_lowercase().contains(&filter_lower) {
+                                            matches_filter = true;
+                                        }
+                                    }
+                                    // Also check type_arguments for the contract
+                                    for type_arg in &payload.type_arguments {
+                                        if type_arg.to_lowercase().contains(&filter_lower) {
+                                            matches_filter = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            
+                            if matches_filter {
+                                break;
+                            }
+                        }
+                        
+                        // If transaction matches, decode ALL events (including transfers, mints, burns)
+                        if matches_filter {
+                            decode_transaction(&tx, None)
+                        } else {
+                            Vec::new() // Skip this transaction
+                        }
+                    };
+                    
+                    // Log and broadcast
+                    if !messages.is_empty() {
+                        let swaps = messages.iter().filter(|m| m.type_ == "swap").count();
+                        let deposits = messages.iter().filter(|m| m.type_ == "deposit").count();
+                        let withdraws = messages.iter().filter(|m| m.type_ == "withdraw").count();
+                        let transfers = messages.iter().filter(|m| m.type_ == "transfer").count();
+                        info!("TX {}: {} swap(s), {} deposit(s), {} withdraw(s), {} transfer(s) -> {} events", 
+                            tx.version, swaps, deposits, withdraws, transfers, messages.len());
+                        
+                        for msg in messages {
+                            let _ = state.tx_broadcast.send(msg);
+                        }
                     }
                     current_version = current_version.max(tx.version + 1);
                 }
@@ -535,7 +688,7 @@ pub async fn stream_transactions(state: Arc<AppState>) {
                     let latest = info.ledger_version;
                     if current_version < latest {
                         warn!("Resetting to latest version: {}", latest);
-                        current_version = latest.saturating_sub(1000); // Start a bit back
+                        current_version = latest; // Start from current
                     }
                 }
                 tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;

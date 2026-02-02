@@ -110,9 +110,10 @@ pub struct Transfer {
     pub to: String,
     pub amount: u64,
     pub token_type: String,
-    pub timestamp: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract_address: Option<String>, // The contract that emitted this event
+    #[serde(skip_serializing)]
+    pub timestamp: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,9 +125,10 @@ pub struct Swap {
     pub token_out: String,
     pub amount_in: u64,
     pub amount_out: u64,
-    pub timestamp: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract_address: Option<String>, // The contract that emitted this event
+    #[serde(skip_serializing)]
+    pub timestamp: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +139,7 @@ pub struct DexEvent {
     pub event_type: String, // e.g., "CollectFeeEvent", "AddLiquidityEvent", "RemoveLiquidityEvent"
     pub contract_address: String,
     pub event_data: serde_json::Value, // Raw event data
+    #[serde(skip_serializing)]
     pub timestamp: u64,
 }
 
@@ -148,6 +151,7 @@ pub struct MintBurn {
     pub token_type: String,
     pub amount: i64,
     pub is_mint: bool,
+    #[serde(skip_serializing)]
     pub timestamp: u64,
 }
 
@@ -158,6 +162,7 @@ pub struct AccountActivity {
     pub account: String,
     pub activity_type: String,
     pub details: serde_json::Value,
+    #[serde(skip_serializing)]
     pub timestamp: u64,
 }
 
